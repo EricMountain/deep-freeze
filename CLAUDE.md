@@ -36,7 +36,11 @@ Entry point `deep-freeze.py` → `backup.Coordinator.run()`:
    disk, including newly-excluded) get `new_status='absent'`; their archive records are flagged
    `deleted` and the superseded archives' `relevant_size` is decremented.
 5. `mark_files_for_backup(...)` — sets `force_backup='Y'` where size or mtime changed.
-6. `backup()` — bundles files needing backup into `tar.gz` archives, rolling to a new archive
+6. `Refresh(db, cc).run()` (`backup/refresh.py`) — picks old, partially-irrelevant archives and
+   also sets `force_backup='Y'` on the files they still hold (see "Archive refresh" below). Must
+   run after `scan()`/`update_deleted_files_new_status()` so `new_size` is populated for anything
+   it marks (see `backup/refresh.py` for the crash reasoning).
+7. `backup()` — bundles files needing backup into `tar.gz` archives, rolling to a new archive
    at `archive_max_size_bytes` (500 MB, hardcoded). Each archive is gpg symmetric-encrypted
    (`gpg -c`, passphrase from the config's key file) to `<name>.enc`, uploaded via
    `aws s3 cp --storage-class DEEP_ARCHIVE`. Upload failure aborts (`check_returncode()`).
@@ -49,8 +53,31 @@ Archive object key format (`new_archive_name`): `YYYY/MM/DD/HH-MM-SS_<client_fqd
 `Purge.run()` (`backup/purge.py`): `fix_stats()` recomputes each archive's `relevant_size`
 from its still-`uploaded` records, then deletes from S3 (`aws s3 rm`) any archive that is
 **100% irrelevant** (`relevant_size = 0`) **and older than 180 days**, flagging it `deleted`
-in the DB. Partial-relevance purging is a TODO (see `db.get_archives_to_delete` comments and
-`TODO.md`).
+in the DB. Partially-irrelevant archives are handled by `Refresh` (below), which drives them to
+0% relevance so `Purge` picks them up in the same run — `Purge` itself is unchanged.
+
+### Archive refresh
+
+`Refresh.run()` (`backup/refresh.py`) reclaims archives that are past the 180-day minimum
+charge duration but only *partially* irrelevant (some files superseded/deleted, some still
+current) — these would otherwise stick around forever, since `Purge` only ever deletes at
+exactly `relevant_size = 0`. It picks the least-relevant, oldest eligible archives, force-backs-up
+the files they still hold via `db.mark_archive_files_for_backup`, and lets the existing
+supersession/purge machinery retire them. Nothing about tarring, encryption, upload, supersession
+or purge changes — this only adds a selection step before `backup()`.
+
+- **Eligibility is age-scaled**: `relevance_ratio = relevant_bytes / total_size` (computed live
+  from `file_archive_records`, not the possibly-stale `s3_archives.relevant_size` column); an
+  archive is eligible once `age_days > 180 + relevance_ratio * 180`. A 10%-relevant archive is
+  eligible at ~198 days; a 90%-relevant one waits until ~342 days — highly-relevant archives are
+  deferred, not excluded.
+- **Per-run cap, per client config**: selection stops (does not skip ahead) at the first candidate
+  that would exceed *either* a count cap (`refresh_max_archives_pct`, default 5% of the config's
+  `uploaded` archives, floored to at least 1) or a byte cap (`refresh_max_bytes`, default 2 GB of
+  relevant bytes re-uploaded per run).
+- **Ordering**: least-relevant first, oldest (`created`) as tiebreaker.
+- Inspect the candidate queue without running a backup: `deep-freeze-ctl.py archives
+  refresh-candidates --client-name --backup-root`.
 
 ## The staging-column pattern (important)
 
@@ -84,6 +111,10 @@ profile name), `client_fqdn, backup_root, status` (`active`), `key_file_path`.
 `backup_client_configs_options` — `(option_id PK, client_fqdn, backup_root, key, value)`,
 unique on `(client_fqdn, backup_root, key)`. Known keys (constants in `ClientConfig`):
 `backups_cross_devices`, `manual_only`, `temporary_directory`; values `'Y'`/`'N'` or a path.
+Also `refresh_archives` (`'Y'`/`'N'`, default `'Y'`), `refresh_max_archives_pct` (int as string,
+default `'5'`), `refresh_max_bytes` (int as string, default `'2000000000'`) — see "Archive
+refresh" above. There is no schema-level default: rows simply may not exist for a given config,
+so refresh code reads these with `.get(key, default)`.
 
 `backup_client_configs_exclusions` — `(client_fqdn, backup_root, pattern)`, PK all three.
 `pattern` is a Python regex matched with `fullmatch` against `/`-prefixed paths relative to
@@ -127,14 +158,15 @@ safely (password manager). Asymmetric/public-key encryption is a repeatedly-note
   use `deep-freeze-ctl.py`.)
 - `deep-freeze-ctl.py` — management CLI over the local DB (never touches S3). Subcommands:
   `config add|list|show|delete|enable|disable|set-option|unset-option`,
-  `exclude add|remove|list`, `files search`, `archives search`. `config add` mirrors
-  `create-config.py` and additionally takes repeatable `--exclude REGEX`. `config disable`
+  `exclude add|remove|list`, `files search`, `archives search|refresh-candidates`. `config add`
+  mirrors `create-config.py` and additionally takes repeatable `--exclude REGEX`. `config disable`
   sets `status='inactive'` (a new status value — the run/backup code only ever selects
   `'active'`, so this cleanly excludes a config from runs without deleting it). `config delete`
   removes the config + its options/exclusions but **keeps** `files`/`file_archive_records`
   history (re-adding the same config re-attaches it); it prompts unless `--force`. The
-  `search` subcommands take SQL `LIKE` patterns (`--pattern`) and optional filters. All new
-  SQL lives as methods on `Database` in `db/db.py`.
+  `search` subcommands take SQL `LIKE` patterns (`--pattern`) and optional filters.
+  `archives refresh-candidates` lists a config's refresh queue (see "Archive refresh" above)
+  without running a backup. All new SQL lives as methods on `Database` in `db/db.py`.
 - `deep-freeze-restore.py --client-name --backup-root --target <relative_path>` — does **not**
   restore; it *prints* the sequence of commands to run: `restore-object` (thaw from Glacier),
   `head-object` (poll), `s3 cp`, `gpg -d`, `tar xzf`. Note the MacOS UTF-8 NFC/NFD matching hack
@@ -155,8 +187,10 @@ safely (password manager). Asymmetric/public-key encryption is a repeatedly-note
 configs (deep-freeze dir, a `test_root` with exclusions and `--no-cross-devices`, and a
 `manual_only` `test_root2` with a temp dir) and a file tree, then the bats cases exercise:
 incremental backup, exclusions, deletions, supersession, manual backup, restore-command
-generation, 180-day purge (by back-dating `s3_archives.created`), and the `deep-freeze-ctl.py`
-management CLI (config CRUD, exclusion management, files/archives search).
+generation, 180-day purge (by back-dating `s3_archives.created`), progressive archive refresh
+(partial relevance, the byte cap, and refresh→supersession→purge closing the loop in one run),
+and the `deep-freeze-ctl.py` management CLI (config CRUD, exclusion management, files/archives
+search).
 
 Run locally: `cd test && ./test.sh` (needs Docker). CI: `.github/workflows/test.yaml` on
 push/PR to `main` runs the same. The bats suite must be run **inside a container**

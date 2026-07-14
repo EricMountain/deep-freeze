@@ -252,6 +252,34 @@ def cmd_archives_search(db, args):
     return 0
 
 
+# -- archives refresh-candidates -----------------------------------------
+
+def cmd_archives_refresh_candidates(db, args):
+    config = db.get_client_config(args.client_name, args.backup_root)
+    if config is None:
+        print(f"No config for ({args.client_name}, {args.backup_root})", file=sys.stderr)
+        return 1
+
+    rows = db.get_archives_to_refresh(config["cloud"], config["region"], config["bucket"],
+                                      args.client_name, args.backup_root)
+    total = 0
+    for r in rows:
+        total += r["relevant_bytes"] or 0
+        r["total_h"] = _human_size(r["total_size"])
+        r["relevant_h"] = _human_size(r["relevant_bytes"])
+        r["pct"] = f"{r['relevant_bytes'] * 100 / r['total_size']:.1f}%" if r["total_size"] else "-"
+    _print_table(rows, [
+        ("archive_id", "ID"),
+        ("archive_file_name", "ARCHIVE"),
+        ("total_h", "TOTAL"),
+        ("relevant_h", "RELEVANT"),
+        ("pct", "PCT"),
+        ("created", "CREATED"),
+    ])
+    print(f"\n{len(rows)} candidate(s), {_human_size(total)} relevant bytes to re-upload")
+    return 0
+
+
 def build_parser():
     parser = FriendlyArgumentParser(
         prog="deep-freeze-ctl",
@@ -353,6 +381,11 @@ def build_parser():
     p_as.add_argument("--region", help="Filter by region")
     p_as.add_argument("--bucket", help="Filter by bucket")
     p_as.set_defaults(func=cmd_archives_search)
+
+    p_arc = archives_sub.add_parser("refresh-candidates",
+                                    help="List archives eligible for refresh, most eligible first")
+    add_target(p_arc)
+    p_arc.set_defaults(func=cmd_archives_refresh_candidates)
 
     return parser
 

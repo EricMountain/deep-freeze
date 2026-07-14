@@ -24,6 +24,9 @@ class ClientConfig():
     BACKUPS_CROSS_DEVICES = "backups_cross_devices"
     MANUAL_ONLY = "manual_only"
     TMP_DIR = "temporary_directory"
+    REFRESH_ARCHIVES = "refresh_archives"
+    REFRESH_MAX_ARCHIVES_PCT = "refresh_max_archives_pct"
+    REFRESH_MAX_BYTES = "refresh_max_bytes"
     YES = "Y"
     NO = "N"
 

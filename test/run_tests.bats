@@ -270,6 +270,101 @@ setup() {
   assert_output --partial "file(s)"
 }
 
+# Test progressive archive refresh
+
+@test "Capture current archive for a still-live file before refresh" {
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select last_archive_id from files where backup_root = '${test_root}' and relative_path = 'd1/e1/f1/f1_1.dat'"
+  assert_success
+  echo "${output}" > "${temp_work_dir}/refresh_old_archive_id"
+}
+
+@test "Back-date every remaining uploaded archive well past the refresh ceiling" {
+  run sqlite3 -echo ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "update s3_archives set created = '$(date -d "18 months ago" "+%Y-%m-%d %H:%M:%S")' where status = 'uploaded'"
+  assert_success
+}
+
+@test "Delete one file, leaving others, so the current archive becomes partially relevant" {
+  run rm "${test_root}/a1/b1/c1/c1_2.dat"
+  assert_success
+}
+
+@test "Run backup 6 (should trigger refresh)" {
+  run ../deep-freeze.py
+  assert_success
+}
+
+@test "Check refresh re-uploaded the still-live file into a new archive" {
+  old_archive_id=$(cat "${temp_work_dir}/refresh_old_archive_id")
+
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select last_archive_id from files where backup_root = '${test_root}' and relative_path = 'd1/e1/f1/f1_1.dat'"
+  assert_success
+  refute_output "${old_archive_id}"
+  echo "${output}" > "${temp_work_dir}/refresh_new_archive_id"
+
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select count(*) from file_archive_records far inner join files f using (file_id)
+     where f.backup_root = '${test_root}' and f.relative_path = 'd1/e1/f1/f1_1.dat'
+     and far.archive_id = ${old_archive_id} and far.status = 'superseded'"
+  assert_output "1"
+
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select count(*) from file_archive_records far inner join files f using (file_id)
+     where f.backup_root = '${test_root}' and f.relative_path = 'd1/e1/f1/f1_1.dat'
+     and far.status = 'uploaded'"
+  assert_output "1"
+}
+
+@test "Check the fully-superseded old archive was purged in the same run" {
+  old_archive_id=$(cat "${temp_work_dir}/refresh_old_archive_id")
+
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select status from s3_archives where archive_id = ${old_archive_id}"
+  assert_output "deleted"
+}
+
+@test "Set a tiny refresh byte budget" {
+  run ../deep-freeze-ctl.py config set-option --client-name="test-host" --backup-root="${test_root}" \
+    --key=refresh_max_bytes --value=1
+  assert_success
+}
+
+@test "Back-date the new archive and delete another file to make it partial again" {
+  new_archive_id=$(cat "${temp_work_dir}/refresh_new_archive_id")
+
+  run sqlite3 -echo ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "update s3_archives set created = '$(date -d "18 months ago" "+%Y-%m-%d %H:%M:%S")' where archive_id = ${new_archive_id}"
+  assert_success
+
+  run rm "${test_root}/d1/e2/f2/f2_1.dat"
+  assert_success
+}
+
+@test "Run backup 7 (refresh should be blocked by the byte cap)" {
+  run ../deep-freeze.py
+  assert_success
+}
+
+@test "Check the capped archive was not refreshed" {
+  new_archive_id=$(cat "${temp_work_dir}/refresh_new_archive_id")
+
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select status from s3_archives where archive_id = ${new_archive_id}"
+  assert_output "uploaded"
+
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select last_archive_id from files where backup_root = '${test_root}' and relative_path = 'd1/e1/f1/f1_1.dat'"
+  assert_output "${new_archive_id}"
+}
+
+@test "Unset the refresh byte budget" {
+  run ../deep-freeze-ctl.py config unset-option --client-name="test-host" --backup-root="${test_root}" \
+    --key=refresh_max_bytes
+  assert_success
+}
+
 # Debugging
 
 # @test "Force error to get DB contents" {

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 from db import Database, ClientConfig, File
 
+from .refresh import Refresh
+
 
 @dataclass
 class Backup():
@@ -47,6 +49,7 @@ class Backup():
             self.client_config.client_fqdn, self.client_config.backup_root)
         self.db.mark_files_for_backup(
             self.client_config.client_fqdn, self.client_config.backup_root)
+        Refresh(self.db, self.client_config).run()
         self.backup()
 
     # WARN: need to change this if we want simultaneous backups

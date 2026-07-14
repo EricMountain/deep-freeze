@@ -356,6 +356,83 @@ class Database():
                 f"Pending deletion: {arch_name} ({id}) {pct:.2f}% relevant ({relevant}/{total}), age: {age_dt}")
             self.flag_archive_pending_deletion(id)
 
+    def count_config_archives(self, cloud: str, region: str, bucket: str,
+                              client_fqdn: str, backup_root: str) -> int:
+        rows = self._fetch_all('''
+              select count(*) as n
+              from s3_archives as s3
+              inner join backup_client_configs as cc using (cloud, region, bucket)
+              where cc.cloud = ?
+              and cc.region = ?
+              and cc.bucket = ?
+              and cc.client_fqdn = ?
+              and cc.backup_root = ?
+              and s3.status = 'uploaded'
+              -- Ensures archives we're considering belong to the client_config
+              and s3.archive_id in (select distinct far.archive_id
+                          from file_archive_records as far
+                          inner join files as f using (file_id)
+                          where far.archive_id = s3.archive_id
+                          and f.client_fqdn = cc.client_fqdn
+                          and f.backup_root = cc.backup_root)
+              ''', (cloud, region, bucket, client_fqdn, backup_root))
+        return rows[0]["n"] if rows else 0
+
+    def get_archives_to_refresh(self, cloud: str, region: str, bucket: str,
+                                client_fqdn: str, backup_root: str) -> list:
+        # relevant_bytes is computed live (not read from s3_archives.relevant_size, which is
+        # only trustworthy after Purge.fix_stats() has run for this cycle - see REFRESH_PLAN.md).
+        # The alias is referenced in an outer WHERE/ORDER BY via a wrapping subquery, since
+        # not all SQLite versions allow referring to a select-list alias directly.
+        return self._fetch_all('''
+              select archive_id, archive_file_name, total_size, created, relevant_bytes
+              from (
+                  select s3.archive_id as archive_id,
+                         s3.archive_file_name as archive_file_name,
+                         s3.total_size as total_size,
+                         s3.created as created,
+                         (select ifnull(sum(far.file_size), 0)
+                            from file_archive_records as far
+                           where far.archive_id = s3.archive_id
+                             and far.status = 'uploaded') as relevant_bytes
+                  from s3_archives as s3
+                  inner join backup_client_configs as cc using (cloud, region, bucket)
+                  where cc.cloud = ?
+                  and cc.region = ?
+                  and cc.bucket = ?
+                  and cc.client_fqdn = ?
+                  and cc.backup_root = ?
+                  and s3.status = 'uploaded'
+                  and s3.total_size > 0
+                  -- Ensures archives we're considering belong to the client_config
+                  and s3.archive_id in (select distinct far.archive_id
+                              from file_archive_records as far
+                              inner join files as f using (file_id)
+                              where far.archive_id = s3.archive_id
+                              and f.client_fqdn = cc.client_fqdn
+                              and f.backup_root = cc.backup_root)
+              ) as candidates
+              where relevant_bytes > 0
+              and relevant_bytes < total_size
+              and julianday('now') - julianday(created)
+                    > 180 + (cast(relevant_bytes as real) / total_size) * 180
+              order by cast(relevant_bytes as real) / total_size asc, created asc
+              ''', (cloud, region, bucket, client_fqdn, backup_root))
+
+    def mark_archive_files_for_backup(self, archive_id: int, client_fqdn: str, backup_root: str) -> int:
+        return self._execute('''
+              update files
+              set force_backup = 'Y'
+              where client_fqdn = ?
+              and backup_root = ?
+              and sweep_mark = 'present'
+              and new_status = 'present'
+              and file_id in (select far.file_id
+                                from file_archive_records as far
+                               where far.archive_id = ?
+                                 and far.status = 'uploaded')
+              ''', (client_fqdn, backup_root, archive_id))
+
     def get_archives_pending_deletion(self, cloud: str, region: str, bucket: str, backup_root: str):
         with self.connection:
             cursor = self.connection.cursor()
