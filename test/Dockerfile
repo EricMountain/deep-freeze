@@ -1,4 +1,4 @@
-FROM ubuntu:23.04
+FROM ubuntu:26.04
 
 # systemd provides systemd-detect-virt
 RUN apt update && \

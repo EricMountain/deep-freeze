@@ -87,7 +87,8 @@ unique on `(client_fqdn, backup_root, key)`. Known keys (constants in `ClientCon
 
 `backup_client_configs_exclusions` — `(client_fqdn, backup_root, pattern)`, PK all three.
 `pattern` is a Python regex matched with `fullmatch` against `/`-prefixed paths relative to
-`backup_root` (see `ClientConfig.is_excluded`). No CLI to manage these yet — insert via raw SQL.
+`backup_root` (see `ClientConfig.is_excluded`). Manage via `deep-freeze-ctl.py exclude …`
+(or raw SQL).
 
 `files` — one row per known file per config. `file_id PK`; identity index on
 `(client_fqdn, backup_root, relative_path)`. Live: `size, modification, status, last_archive_id`.
@@ -122,7 +123,18 @@ safely (password manager). Asymmetric/public-key encryption is a repeatedly-note
   single config (used for `manual_only` ones) via `Coordinator.run_manual`.
 - `create-config.py` — writes a `backup_client_configs` (+ options) row. Flags:
   `--cloud-provider --region --aws-profile --bucket --client-name --backup-root --key-file`
-  `[--no-cross-devices] [--manual-only] [--temp-directory]`. No exclusions flag yet.
+  `[--no-cross-devices] [--manual-only] [--temp-directory]`. (For exclusions and full CRUD
+  use `deep-freeze-ctl.py`.)
+- `deep-freeze-ctl.py` — management CLI over the local DB (never touches S3). Subcommands:
+  `config add|list|show|delete|enable|disable|set-option|unset-option`,
+  `exclude add|remove|list`, `files search`, `archives search`. `config add` mirrors
+  `create-config.py` and additionally takes repeatable `--exclude REGEX`. `config disable`
+  sets `status='inactive'` (a new status value — the run/backup code only ever selects
+  `'active'`, so this cleanly excludes a config from runs without deleting it). `config delete`
+  removes the config + its options/exclusions but **keeps** `files`/`file_archive_records`
+  history (re-adding the same config re-attaches it); it prompts unless `--force`. The
+  `search` subcommands take SQL `LIKE` patterns (`--pattern`) and optional filters. All new
+  SQL lives as methods on `Database` in `db/db.py`.
 - `deep-freeze-restore.py --client-name --backup-root --target <relative_path>` — does **not**
   restore; it *prints* the sequence of commands to run: `restore-object` (thaw from Glacier),
   `head-object` (poll), `s3 cp`, `gpg -d`, `tar xzf`. Note the MacOS UTF-8 NFC/NFD matching hack
@@ -143,7 +155,8 @@ safely (password manager). Asymmetric/public-key encryption is a repeatedly-note
 configs (deep-freeze dir, a `test_root` with exclusions and `--no-cross-devices`, and a
 `manual_only` `test_root2` with a temp dir) and a file tree, then the bats cases exercise:
 incremental backup, exclusions, deletions, supersession, manual backup, restore-command
-generation, and 180-day purge (by back-dating `s3_archives.created`).
+generation, 180-day purge (by back-dating `s3_archives.created`), and the `deep-freeze-ctl.py`
+management CLI (config CRUD, exclusion management, files/archives search).
 
 Run locally: `cd test && ./test.sh` (needs Docker). CI: `.github/workflows/test.yaml` on
 push/PR to `main` runs the same. The bats suite must be run **inside a container**

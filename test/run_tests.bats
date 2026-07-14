@@ -23,31 +23,31 @@ setup() {
 }
 
 @test "Check test_root files have been loaded" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from files where backup_root = '${test_root}'"
   assert_output "5"
 }
 
 @test "Check deep-freeze files have been loaded too" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from files where backup_root = '${HOME}/.deep-freeze-backups'"
   assert_output "1"
 }
 
 @test "Check test_root has been backed up" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from files f inner join file_archive_records far using (file_id) where f.backup_root = '${test_root}' and far.status='uploaded'"
   assert_output "5"
 }
 
 @test "Check deep-freeze DB has been backed up" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from files f inner join file_archive_records far using (file_id) where f.backup_root = '${HOME}/.deep-freeze-backups' and far.status='uploaded'"
   assert_output "1"
 }
 
 @test "Check test_root2 has not been loaded as it is manually backed up" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from files where backup_root = '${test_root2}'"
   assert_output "0"
 }
@@ -75,21 +75,21 @@ setup() {
 }
 
 @test "Check superseded and uploaded file counts including deep-freeze database" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from file_archive_records where status='uploaded'"
   assert_output "5"
 
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from file_archive_records where status='superseded'"
   assert_output "2"
 }
 
 @test "Check newly excluded file is considered deleted" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from files where relative_path = 'd1/e2/f2/not_initially_excluded_file3.dat' and status = 'absent'"
   assert_output "1"
 
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from file_archive_records where status='deleted'"
   assert_output "1"
 }
@@ -105,12 +105,12 @@ setup() {
 }
 
 @test "Check deleted file detected" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from files where relative_path = 'a1/b1/c1/c1_1.dat' and status = 'absent'"
   assert_output "1"
 
   # File excluded above is deleted too
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from file_archive_records where status='deleted'"
   assert_output "2"
 }
@@ -128,19 +128,19 @@ setup() {
 }
 
 @test "Check test_root2 has been loaded" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from files where backup_root = '${test_root2}'"
   assert_output "1"
 }
 
 @test "Check test_root2 has been backed up" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from files f inner join file_archive_records far using (file_id) where far.status='uploaded' and f.backup_root = '${HOME}/.deep-freeze-backups'"
   assert_output "1"
 }
 
 @test "Check the change in test_root was not backed up" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from files where relative_path = 'd1/e2/f2/f2_1.dat' and size = 3072"
   assert_output "1"
 }
@@ -188,9 +188,86 @@ setup() {
 }
 
 @test "Check old superseded archives have been deleted" {
-  run sqlite3 -echo -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
     "select count(*) from s3_archives where status='deleted'"
   assert_output "2"
+}
+
+# Test the deep-freeze-ctl management CLI
+
+@test "ctl lists existing configs" {
+  run ../deep-freeze-ctl.py config list
+  assert_success
+  assert_output --partial "${test_root}"
+  assert_output --partial "test-host"
+}
+
+@test "ctl searches backed-up files" {
+  run ../deep-freeze-ctl.py files search --pattern '%f2_1.dat' --backup-root "${test_root}"
+  assert_success
+  assert_output --partial "f2_1.dat"
+}
+
+@test "ctl searches uploaded archives" {
+  run ../deep-freeze-ctl.py archives search --status uploaded
+  assert_success
+  assert_output --partial ".tar.gz"
+}
+
+@test "ctl adds a throwaway config with an exclusion" {
+  run ../deep-freeze-ctl.py config add --aws-profile=toto --bucket=bucket \
+    --client-name="test-host" --backup-root=/tmp/ctl_test_root \
+    --key-file=/deep-freeze/test/key --manual-only --exclude '/junk/.*'
+  assert_success
+
+  run ../deep-freeze-ctl.py config show --client-name="test-host" --backup-root=/tmp/ctl_test_root
+  assert_success
+  assert_output --partial "manual_only = Y"
+  assert_output --partial "/junk/.*"
+}
+
+@test "ctl manages exclusions and options on a config" {
+  run ../deep-freeze-ctl.py exclude add --client-name="test-host" \
+    --backup-root=/tmp/ctl_test_root --pattern '/more/.*'
+  assert_success
+
+  run ../deep-freeze-ctl.py exclude list --client-name="test-host" --backup-root=/tmp/ctl_test_root
+  assert_output --partial "/more/.*"
+
+  run ../deep-freeze-ctl.py exclude remove --client-name="test-host" \
+    --backup-root=/tmp/ctl_test_root --pattern '/junk/.*'
+  assert_success
+
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select count(*) from backup_client_configs_exclusions where backup_root='/tmp/ctl_test_root'"
+  assert_output "1"
+
+  run ../deep-freeze-ctl.py config disable --client-name="test-host" --backup-root=/tmp/ctl_test_root
+  assert_success
+
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select status from backup_client_configs where backup_root='/tmp/ctl_test_root'"
+  assert_output "inactive"
+}
+
+@test "ctl deletes a config but keeps file history" {
+  run ../deep-freeze-ctl.py config delete --client-name="test-host" \
+    --backup-root=/tmp/ctl_test_root --force
+  assert_success
+
+  # Config, options and exclusions are gone
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select count(*) from backup_client_configs where backup_root='/tmp/ctl_test_root'"
+  assert_output "0"
+
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select count(*) from backup_client_configs_exclusions where backup_root='/tmp/ctl_test_root'"
+  assert_output "0"
+
+  # An existing (real) config's file history is untouched
+  run ../deep-freeze-ctl.py files search --backup-root "${test_root}"
+  assert_success
+  assert_output --partial "file(s)"
 }
 
 # Debugging

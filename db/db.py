@@ -448,3 +448,183 @@ class Database():
                 entries.append(entry)
 
             return entries
+
+    # -- Helpers -----------------------------------------------------------
+
+    def _fetch_all(self, query: str, params=()) -> list:
+        with self.connection:
+            cursor = self.connection.cursor()
+            cursor.execute(query, params)
+
+            entries = []
+            for row in cursor:
+                entry = {}
+                for col in row.keys():
+                    entry[col] = row[col]
+                entries.append(entry)
+
+            return entries
+
+    def _execute(self, query: str, params=()) -> int:
+        with self.connection:
+            cursor = self.connection.cursor()
+            cursor.execute(query, params)
+            return cursor.rowcount
+
+    # -- Backup client configs (CRUD) -------------------------------------
+
+    def list_client_configs(self, status: str = None) -> list:
+        query = '''
+              select client_fqdn, backup_root, status, cloud, region, bucket,
+                     credentials, key_file_path
+              from backup_client_configs
+              '''
+        params = ()
+        if status is not None:
+            query += ' where status = ?'
+            params = (status,)
+        query += ' order by client_fqdn, backup_root'
+        return self._fetch_all(query, params)
+
+    def get_client_config(self, client_fqdn: str, backup_root: str) -> dict:
+        rows = self._fetch_all('''
+              select client_fqdn, backup_root, status, cloud, region, bucket,
+                     credentials, key_file_path
+              from backup_client_configs
+              where client_fqdn = ?
+              and backup_root = ?
+              ''', (client_fqdn, backup_root))
+        return rows[0] if rows else None
+
+    def get_config_options(self, client_fqdn: str, backup_root: str) -> list:
+        return self._fetch_all('''
+              select key, value
+              from backup_client_configs_options
+              where client_fqdn = ?
+              and backup_root = ?
+              order by key
+              ''', (client_fqdn, backup_root))
+
+    def get_config_exclusions(self, client_fqdn: str, backup_root: str) -> list:
+        return self._fetch_all('''
+              select pattern
+              from backup_client_configs_exclusions
+              where client_fqdn = ?
+              and backup_root = ?
+              order by pattern
+              ''', (client_fqdn, backup_root))
+
+    def count_config_files(self, client_fqdn: str, backup_root: str) -> int:
+        rows = self._fetch_all('''
+              select count(*) as n
+              from files
+              where client_fqdn = ?
+              and backup_root = ?
+              and status = 'present'
+              ''', (client_fqdn, backup_root))
+        return rows[0]["n"] if rows else 0
+
+    def set_client_config_status(self, client_fqdn: str, backup_root: str, status: str) -> int:
+        return self._execute('''
+              update backup_client_configs
+              set status = ?
+              where client_fqdn = ?
+              and backup_root = ?
+              ''', (status, client_fqdn, backup_root))
+
+    def delete_client_config(self, client_fqdn: str, backup_root: str) -> int:
+        # Remove the config and its dependent options/exclusions. File and
+        # archive history rows are left intact on purpose (they record what was
+        # already uploaded to S3); re-adding the same config re-attaches them.
+        self._execute('''
+              delete from backup_client_configs_options
+              where client_fqdn = ? and backup_root = ?
+              ''', (client_fqdn, backup_root))
+        self._execute('''
+              delete from backup_client_configs_exclusions
+              where client_fqdn = ? and backup_root = ?
+              ''', (client_fqdn, backup_root))
+        return self._execute('''
+              delete from backup_client_configs
+              where client_fqdn = ? and backup_root = ?
+              ''', (client_fqdn, backup_root))
+
+    def set_config_option(self, client_fqdn: str, backup_root: str, key: str, value: str) -> int:
+        return self._execute('''
+              insert into backup_client_configs_options(client_fqdn, backup_root, key, value)
+              values(?,?,?,?)
+              on conflict(client_fqdn, backup_root, key) do update set value = excluded.value
+              ''', (client_fqdn, backup_root, key, value))
+
+    def delete_config_option(self, client_fqdn: str, backup_root: str, key: str) -> int:
+        return self._execute('''
+              delete from backup_client_configs_options
+              where client_fqdn = ? and backup_root = ? and key = ?
+              ''', (client_fqdn, backup_root, key))
+
+    def add_config_exclusion(self, client_fqdn: str, backup_root: str, pattern: str) -> int:
+        return self._execute('''
+              insert or ignore into backup_client_configs_exclusions(client_fqdn, backup_root, pattern)
+              values(?,?,?)
+              ''', (client_fqdn, backup_root, pattern))
+
+    def delete_config_exclusion(self, client_fqdn: str, backup_root: str, pattern: str) -> int:
+        return self._execute('''
+              delete from backup_client_configs_exclusions
+              where client_fqdn = ? and backup_root = ? and pattern = ?
+              ''', (client_fqdn, backup_root, pattern))
+
+    # -- Searching backups (files & archives) -----------------------------
+
+    def search_files(self, pattern: str = None, client_fqdn: str = None,
+                     backup_root: str = None, status: str = None) -> list:
+        query = '''
+              select f.file_id, f.client_fqdn, f.backup_root, f.relative_path,
+                     f.size, f.modification, f.status, f.last_archive_id,
+                     s3.archive_file_name as last_archive_name
+              from files f
+              left join s3_archives s3 on (f.last_archive_id = s3.archive_id)
+              where 1 = 1
+              '''
+        params = []
+        if pattern is not None:
+            query += ' and f.relative_path like ?'
+            params.append(pattern)
+        if client_fqdn is not None:
+            query += ' and f.client_fqdn = ?'
+            params.append(client_fqdn)
+        if backup_root is not None:
+            query += ' and f.backup_root = ?'
+            params.append(backup_root)
+        if status is not None:
+            query += ' and f.status = ?'
+            params.append(status)
+        query += ' order by f.client_fqdn, f.backup_root, f.relative_path'
+        return self._fetch_all(query, tuple(params))
+
+    def search_archives(self, name_pattern: str = None, status: str = None,
+                        cloud: str = None, region: str = None, bucket: str = None) -> list:
+        query = '''
+              select archive_id, cloud, region, bucket, archive_file_name,
+                     total_size, relevant_size, status, created
+              from s3_archives
+              where 1 = 1
+              '''
+        params = []
+        if name_pattern is not None:
+            query += ' and archive_file_name like ?'
+            params.append(name_pattern)
+        if status is not None:
+            query += ' and status = ?'
+            params.append(status)
+        if cloud is not None:
+            query += ' and cloud = ?'
+            params.append(cloud)
+        if region is not None:
+            query += ' and region = ?'
+            params.append(region)
+        if bucket is not None:
+            query += ' and bucket = ?'
+            params.append(bucket)
+        query += ' order by created'
+        return self._fetch_all(query, tuple(params))
