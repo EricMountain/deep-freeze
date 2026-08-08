@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 
 import argparse
+import sys
 
 from backup import Coordinator
+from backup.lock import AlreadyRunning
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Runs backups')
@@ -27,4 +29,8 @@ if __name__ == '__main__':
 
     print(f"{args}")
     c = Coordinator()
-    c.run_manual(args.cloud_provider, args.region, args.client_name, args.backup_root)
+    try:
+        c.run_manual(args.cloud_provider, args.region, args.client_name, args.backup_root)
+    except AlreadyRunning as e:
+        print(e, file=sys.stderr)
+        sys.exit(75)  # transient error, matches the deep-freeze wrapper's other skip conditions

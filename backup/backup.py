@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from db import Database, ClientConfig, File
 
 from .refresh import Refresh
+from .lock import RunLock
 
 
 @dataclass
@@ -52,22 +53,17 @@ class Backup():
         Refresh(self.db, self.client_config).run()
         self.backup()
 
-    # WARN: need to change this if we want simultaneous backups
     def prepare_backup(self):
-        self.db.connection.execute('''delete from file_archive_records
-                                   where status = 'pending_upload'
-                              ''')
-        self.db.connection.execute('''delete from s3_archives
-                                   where status = 'pending_upload'
-                              ''')
-        self.db.connection.execute('''update files
-                                   set new_size = null,
-                                       new_modification = null,
-                                       new_status = null
-                                   where new_status is not null
-                              ''')
+        self.db.prepare_backup(
+            self.client_config.client_fqdn, self.client_config.backup_root)
 
     def scan(self):
+        # The run lock lives alongside the DB (see RunLock), inside the backup_root of the
+        # config that backs up the deep-freeze dir itself - it's transient runtime state, not
+        # data to preserve, so it must never be swept up as a file to back up.
+        lock_path = os.path.join(
+            os.path.dirname(self.db.db_path), RunLock.LOCK_FILE_NAME)
+
         self.db.connection.execute("BEGIN")
         for root, dirs, files in os.walk(self.client_config.backup_root, followlinks=False):
             relative_root = root.replace(self.client_config.backup_root, "")
@@ -75,6 +71,8 @@ class Backup():
                 dirs[:] = [dir for dir in dirs if not os.path.ismount(
                     os.path.join(root, dir)) and not self.client_config.is_excluded(relative_root, dir)]
             for file in files:
+                if os.path.join(root, file) == lock_path:
+                    continue
                 if not self.client_config.is_excluded(relative_root, file):
                     File(self.db, self.client_config, root, file).upsert()
         self.db.connection.commit()

@@ -15,6 +15,29 @@ setup() {
     ./initial_setup.sh
 }
 
+# Test the run lock (RunLock, backup/lock.py)
+
+@test "Reject a second run while the lock is already held" {
+  local lock_file="${HOME}/.deep-freeze-backups/deep-freeze.lock"
+  exec {lock_fd}>"${lock_file}"
+  flock -n "${lock_fd}"
+
+  run ../deep-freeze.py
+  assert_failure 75
+  assert_output --partial "already using"
+
+  flock -u "${lock_fd}"
+  exec {lock_fd}>&-
+}
+
+@test "Check the held-lock run left no trace in the DB" {
+  # The lock is taken before any config is processed, so a rejected run must not
+  # have created any files/archives. "Run backup 1" below proves a normal run
+  # still succeeds once the lock is free.
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db "select count(*) from files"
+  assert_output "0"
+}
+
 # Test automatic backups
 
 @test "Run backup 1" {
@@ -363,6 +386,63 @@ setup() {
   run ../deep-freeze-ctl.py config unset-option --client-name="test-host" --backup-root="${test_root}" \
     --key=refresh_max_bytes
   assert_success
+}
+
+# Test that prepare_backup() is scoped to the config it's about to run (db.Database.prepare_backup),
+# not global across the whole DB - this is what makes it safe for one config's prepare_backup() to
+# run while another config still has "pending_upload"-style staging state around.
+
+@test "Fabricate leftover pending-upload state for a config this run won't touch" {
+  # test_root2 is manual_only, so a scheduled `deep-freeze.py` run never calls
+  # Backup(test_root2 config).run() itself - it must not touch this fabricated
+  # "leftover crash" state via some *other* config's prepare_backup() either.
+  file_id=$(sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select file_id from files where backup_root = '${test_root2}' limit 1")
+  [ -n "${file_id}" ]
+  echo "${file_id}" > "${temp_work_dir}/scoping_file_id"
+
+  run sqlite3 ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "insert into s3_archives (cloud, region, bucket, archive_file_name, total_size, relevant_size, status)
+     values ('aws', 'eu-north-1', 'bucket', 'fake-pending-archive-for-scoping-test', 100, 100, 'pending_upload')"
+  assert_success
+
+  run sqlite3 ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "insert into file_archive_records (file_id, archive_id, file_size, file_modification, status)
+     select f.file_id, s3.archive_id, f.size, f.modification, 'pending_upload'
+     from s3_archives s3, files f
+     where s3.archive_file_name = 'fake-pending-archive-for-scoping-test'
+     and f.file_id = ${file_id}"
+  assert_success
+
+  run sqlite3 ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "update files set new_size = size, new_modification = modification, new_status = 'present'
+     where file_id = ${file_id}"
+  assert_success
+}
+
+@test "Run backup 8 (other configs' prepare_backup must not wipe the untouched config's state)" {
+  run ../deep-freeze.py
+  assert_success
+}
+
+@test "Check the untouched config's fabricated pending archive survived" {
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select status from s3_archives where archive_file_name = 'fake-pending-archive-for-scoping-test'"
+  assert_output "pending_upload"
+}
+
+@test "Check the untouched config's fabricated file_archive_record survived" {
+  file_id=$(cat "${temp_work_dir}/scoping_file_id")
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select count(*) from file_archive_records where file_id = ${file_id} and status = 'pending_upload'"
+  assert_output "1"
+}
+
+@test "Check the untouched config's staging columns were not nulled" {
+  file_id=$(cat "${temp_work_dir}/scoping_file_id")
+  run sqlite3 -readonly ~/.deep-freeze-backups/deep-freeze-backups.db \
+    "select new_status from files where file_id = ${file_id}"
+  assert_output "present"
 }
 
 # Debugging

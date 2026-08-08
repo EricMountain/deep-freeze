@@ -24,6 +24,47 @@ class Database():
 
         MaintainSchema(self.connection)
 
+    def prepare_backup(self, client_fqdn, backup_root):
+        # Scoped to this config's own rows: prepare_backup() only ever runs for one
+        # config at a time (RunLock prevents overlapping processes), but scoping it
+        # anyway means it can't clobber another config's in-flight staging state if
+        # a prior crash left pending_upload leftovers for more than one config.
+        with self.connection:
+            cursor = self.connection.cursor()
+            cursor.execute('''
+                  delete from file_archive_records
+                  where status = 'pending_upload'
+                  and file_id in (select file_id from files
+                                    where client_fqdn = ? and backup_root = ?)
+                  ''', (client_fqdn, backup_root))
+
+        with self.connection:
+            cursor = self.connection.cursor()
+            # A pending_upload archive with no file_archive_records at all never got as
+            # far as having a file added to it, so it was never uploaded to S3 either -
+            # safe to drop regardless of which config created it.
+            cursor.execute('''
+                  delete from s3_archives
+                  where status = 'pending_upload'
+                  and (archive_id in (select far.archive_id
+                                         from file_archive_records far
+                                        inner join files f on f.file_id = far.file_id
+                                        where f.client_fqdn = ? and f.backup_root = ?)
+                       or archive_id not in (select archive_id from file_archive_records))
+                  ''', (client_fqdn, backup_root))
+
+        with self.connection:
+            cursor = self.connection.cursor()
+            cursor.execute('''
+                  update files
+                  set new_size = null,
+                      new_modification = null,
+                      new_status = null
+                  where client_fqdn = ?
+                  and backup_root = ?
+                  and new_status is not null
+                  ''', (client_fqdn, backup_root))
+
     def set_sweep_mark(self, client_fqdn, backup_root):
         with self.connection:
             cursor = self.connection.cursor()
