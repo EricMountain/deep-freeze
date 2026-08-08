@@ -18,15 +18,22 @@ No package manager beyond `requirements.txt`. External CLI dependencies: `aws` (
 
 Entry point `deep-freeze.py` → `backup.Coordinator.run()`:
 
-1. `ClientConfigFactory.get_active_client_configs()` loads every `active` config from the DB
+1. `Coordinator.run()`/`run_manual()` take `RunLock` (`backup/lock.py`), an exclusive
+   non-blocking `flock` on `~/.deep-freeze-backups/deep-freeze.lock`, for the whole call.
+   If another `deep-freeze`/`deep-freeze-manual.py` process already holds it, this raises
+   `AlreadyRunning` immediately rather than blocking (entry-point scripts catch it and exit
+   75). Because it's a kernel `flock`, a holder that dies for any reason drops the lock
+   automatically — there's no stale-lock file to detect or clean up.
+2. `ClientConfigFactory.get_active_client_configs()` loads every `active` config from the DB
    (the config whose `backup_root` is the deep-freeze dir itself is always processed **last**,
    so the DB reflecting this run gets backed up after everything else).
-2. For each config (skipping `manual_only` ones) → `Backup(db, cc).run()` then `Purge(db, cc).run()`.
+3. For each config (skipping `manual_only` ones) → `Backup(db, cc).run()` then `Purge(db, cc).run()`.
 
 `Backup.run()` (`backup/backup.py`) is the core incremental algorithm:
 
-1. `prepare_backup()` — clears any `pending_upload` leftovers from an interrupted prior run
-   and resets `new_*` columns. **Not safe for simultaneous backups** (see WARN comment).
+1. `prepare_backup()` (`db.py`, scoped to this config's `client_fqdn`/`backup_root`) — clears
+   any `pending_upload` leftovers from an interrupted prior run of *this* config and resets its
+   `new_*` columns.
 2. `set_sweep_mark(...)` — marks all known files for this config as `sweep_mark='absent'`.
 3. `scan()` — `os.walk` over `backup_root`. For each non-excluded file, `File.upsert()`
    inserts/updates the `files` row, setting `sweep_mark='present'` and the `new_size` /
@@ -203,7 +210,9 @@ deletes the DB.
 - Several limits are hardcoded: 500 MB archive size, 180-day purge age, DB path.
 - SQL is inline-stringed in `db/db.py`; keep new queries there and parameterize (`?`).
 - Times: file mtimes stored as UTC strings `%Y-%m-%d %H:%M:%S %Z`; archive `created` is UTC.
-- Simultaneous/concurrent backups are **not** supported (`prepare_backup` global cleanup).
+- Simultaneous/concurrent backups are prevented by `RunLock` (`backup/lock.py`), a non-blocking
+  `flock` taken for the whole `Coordinator.run()`/`run_manual()` call; a second overlapping
+  process raises `AlreadyRunning` rather than racing the first (see architecture section above).
 - Dev DB path is commented out in `db/db.py` if you need to point at a scratch DB.
 - Python deps are in `.venv` (direnv `.envrc` exposes it); core code imports stdlib only.
 - See `TODO.md` for the maintainer's roadmap (asymmetric encryption, partial-relevance purge,
