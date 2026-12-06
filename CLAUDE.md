@@ -200,7 +200,12 @@ and the `deep-freeze-ctl.py` management CLI (config CRUD, exclusion management, 
 search).
 
 Run locally: `cd test && ./test.sh` (needs Docker). CI: `.github/workflows/test.yaml` on
-push/PR to `main` runs the same. The bats suite must be run **inside a container**
+push/PR to `main` runs the same; its `build` job is a required status check on `main`.
+
+Dependabot (`.github/dependabot.yml`) opens weekly update PRs for pip, GitHub Actions and the
+test Docker image. `.github/workflows/dependabot-auto-merge.yaml` enables squash auto-merge for
+Actions updates and pip patch/minor updates (merged once `build` passes); pip majors and Docker
+base-image bumps are left for manual review. The bats suite must be run **inside a container**
 (`initial_setup.sh` refuses otherwise) because it writes to `~/.deep-freeze-backups` and
 deletes the DB.
 

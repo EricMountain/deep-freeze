@@ -1,0 +1,28 @@
+# Automated dependency updates. Patch/minor bumps (and GitHub Actions bumps) are
+# auto-merged by .github/workflows/dependabot-auto-merge.yaml once the "build"
+# test job passes; anything else is left open for manual review.
+version: 2
+updates:
+  # Python deps for report.py (core code is stdlib-only).
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      python:
+        update-types: ["minor", "patch"]
+
+  # Actions used by .github/workflows/*.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Base image of the test container (test/Dockerfile).
+  - package-ecosystem: "docker"
+    directory: "/test"
+    schedule:
+      interval: "weekly"
